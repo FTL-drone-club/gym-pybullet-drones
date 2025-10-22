@@ -20,7 +20,7 @@
 **Description:** Angular velocity
 
 # Input topics (simulator is a subscriber)
-## `/drone<id>/rc_channel`
+## `/drone<id>/rc_channels`
 **Type:** `std_msgs/Int32MultiArray`
 
 **Description:** RC-channels as [throttle, roll, pitch, yaw]
