@@ -119,7 +119,7 @@ class CTBRControl(object):
         ----------
         control_timestep : float
             The time step at which control is computed.
-        cur_pos : ndarray
+        cur_pos : ndarrayЫ
             (3,1)-shaped array of floats containing the current position.
         cur_quat : ndarray
             (4,1)-shaped array of floats containing the current orientation as a quaternion.

@@ -8,7 +8,7 @@ from typing import Callable, Optional
 from gym_pybullet_drones.utils.enums import DroneModel
 from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.envs import BetaAviary
-from gym_pybullet_drones.control import CTBRControl
+from gym_pybullet_drones.control.CTBRControl import CTBRControl
 
 from gym_pybullet_drones.control.DSLPIDControl import DSLPIDControl
 from gym_pybullet_drones.utils import Logger
@@ -34,7 +34,7 @@ class DroneSim:
 
         # Initial ring around (0, -r)
         r = 0.3
-        base_z = 0
+        base_z = 0.1
         z_step = 0.05
         self.init_xyzs = np.array([
             [
@@ -96,15 +96,15 @@ class DroneSim:
     def run(self, task_fn: Optional[Callable] = None):
         """Run the sim. If task_fn is None, drones hover (zero actions)."""
         self.build()
-        actions = np.zeros((self.cfg.num_drones, 4))
-        # actions = np.array([[10000.0, 10000.0, 10000.0, 10000.0]])
+        # actions = np.zeros((self.cfg.num_drones, 4))
+        actions = np.array([[10000., 10., 10., 10.]])
         start = time.time()
 
         steps = int(self.cfg.duration_sec * self.env.CTRL_FREQ)
         # for i in range(steps):
         i = 0
         while True:
-            obs, _, _, _, _ = self.env.step(actions)
+            obs, _, _, _, _ = self.env.step(actions, i)
 
             if task_fn is not None:
                 task_fn(self, i, obs, actions)

@@ -6,7 +6,7 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics
 
 @dataclass
 class SimConfig:
-    drone_model: DroneModel = DroneModel("cf2x")
+    drone_model: DroneModel = DroneModel("racer")
     num_drones: int = 1
     physics: Physics = Physics("pyb")
     use_gui: bool = True  # must be True for hardware renderer
