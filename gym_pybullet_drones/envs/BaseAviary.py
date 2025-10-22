@@ -4,6 +4,8 @@ import time
 import collections
 from datetime import datetime
 import xml.etree.ElementTree as etxml
+
+import cv2
 import pkg_resources
 from PIL import Image
 # import pkgutil
@@ -14,28 +16,34 @@ import pybullet_data
 import gymnasium as gym
 from gym_pybullet_drones.utils.enums import DroneModel, Physics, ImageType
 
+import rclpy
+from rclpy.node import Node
+import std_msgs.msg
+import sensor_msgs.msg
+import geometry_msgs.msg
+
 
 class BaseAviary(gym.Env):
     """Base class for "drone aviary" Gym environments."""
 
     # metadata = {'render.modes': ['human']}
-    
+
     ################################################################################
 
     def __init__(self,
-                 drone_model: DroneModel=DroneModel.CF2X,
-                 num_drones: int=1,
-                 neighbourhood_radius: float=np.inf,
+                 drone_model: DroneModel = DroneModel.CF2X,
+                 num_drones: int = 1,
+                 neighbourhood_radius: float = np.inf,
                  initial_xyzs=None,
                  initial_rpys=None,
-                 physics: Physics=Physics.PYB,
+                 physics: Physics = Physics.PYB,
                  pyb_freq: int = 240,
                  ctrl_freq: int = 240,
                  gui=False,
                  record=False,
                  obstacles=False,
                  user_debug_gui=True,
-                 vision_attributes=False,
+                 vision_attributes=True,
                  output_folder='results'
                  ):
         """Initialization of a generic aviary environment.
@@ -72,8 +80,8 @@ class BaseAviary(gym.Env):
         """
         #### Constants #############################################
         self.G = 9.8
-        self.RAD2DEG = 180/np.pi
-        self.DEG2RAD = np.pi/180
+        self.RAD2DEG = 180 / np.pi
+        self.DEG2RAD = np.pi / 180
         self.CTRL_FREQ = ctrl_freq
         self.PYB_FREQ = pyb_freq
         if self.PYB_FREQ % self.CTRL_FREQ != 0:
@@ -95,60 +103,69 @@ class BaseAviary(gym.Env):
         self.OUTPUT_FOLDER = output_folder
         #### Load the drone properties from the .urdf file #########
         self.M, \
-        self.L, \
-        self.THRUST2WEIGHT_RATIO, \
-        self.J, \
-        self.J_INV, \
-        self.KF, \
-        self.KM, \
-        self.COLLISION_H,\
-        self.COLLISION_R, \
-        self.COLLISION_Z_OFFSET, \
-        self.MAX_SPEED_KMH, \
-        self.GND_EFF_COEFF, \
-        self.PROP_RADIUS, \
-        self.DRAG_COEFF, \
-        self.DW_COEFF_1, \
-        self.DW_COEFF_2, \
-        self.DW_COEFF_3 = self._parseURDFParameters()
-        print("[INFO] BaseAviary.__init__() loaded parameters from the drone's .urdf:\n[INFO] m {:f}, L {:f},\n[INFO] ixx {:f}, iyy {:f}, izz {:f},\n[INFO] kf {:e}, km {:e},\n[INFO] t2w {:f}, max_speed_kmh {:f},\n[INFO] gnd_eff_coeff {:f}, prop_radius {:f},\n[INFO] drag_xy_coeff {:f}, drag_z_coeff {:f},\n[INFO] dw_coeff_1 {:f}, dw_coeff_2 {:f}, dw_coeff_3 {:f}".format(
-            self.M, self.L, self.J[0,0], self.J[1,1], self.J[2,2], self.KF, self.KM, self.THRUST2WEIGHT_RATIO, self.MAX_SPEED_KMH, self.GND_EFF_COEFF, self.PROP_RADIUS, self.DRAG_COEFF[0], self.DRAG_COEFF[2], self.DW_COEFF_1, self.DW_COEFF_2, self.DW_COEFF_3))
+            self.L, \
+            self.THRUST2WEIGHT_RATIO, \
+            self.J, \
+            self.J_INV, \
+            self.KF, \
+            self.KM, \
+            self.COLLISION_H, \
+            self.COLLISION_R, \
+            self.COLLISION_Z_OFFSET, \
+            self.MAX_SPEED_KMH, \
+            self.GND_EFF_COEFF, \
+            self.PROP_RADIUS, \
+            self.DRAG_COEFF, \
+            self.DW_COEFF_1, \
+            self.DW_COEFF_2, \
+            self.DW_COEFF_3 = self._parseURDFParameters()
+        print(
+            "[INFO] BaseAviary.__init__() loaded parameters from the drone's .urdf:\n[INFO] m {:f}, L {:f},\n[INFO] ixx {:f}, iyy {:f}, izz {:f},\n[INFO] kf {:e}, km {:e},\n[INFO] t2w {:f}, max_speed_kmh {:f},\n[INFO] gnd_eff_coeff {:f}, prop_radius {:f},\n[INFO] drag_xy_coeff {:f}, drag_z_coeff {:f},\n[INFO] dw_coeff_1 {:f}, dw_coeff_2 {:f}, dw_coeff_3 {:f}".format(
+                self.M, self.L, self.J[0, 0], self.J[1, 1], self.J[2, 2], self.KF, self.KM, self.THRUST2WEIGHT_RATIO,
+                self.MAX_SPEED_KMH, self.GND_EFF_COEFF, self.PROP_RADIUS, self.DRAG_COEFF[0], self.DRAG_COEFF[2],
+                self.DW_COEFF_1, self.DW_COEFF_2, self.DW_COEFF_3))
+        self.ROS_TOPICS_QUEUE_SIZE = 10
         #### Compute constants #####################################
-        self.GRAVITY = self.G*self.M
-        self.HOVER_RPM = np.sqrt(self.GRAVITY / (4*self.KF))
-        self.MAX_RPM = np.sqrt((self.THRUST2WEIGHT_RATIO*self.GRAVITY) / (4*self.KF))
-        self.MAX_THRUST = (4*self.KF*self.MAX_RPM**2)
+        self.GRAVITY = self.G * self.M
+        self.HOVER_RPM = np.sqrt(self.GRAVITY / (4 * self.KF))
+        self.MAX_RPM = np.sqrt((self.THRUST2WEIGHT_RATIO * self.GRAVITY) / (4 * self.KF))
+        self.MAX_THRUST = (4 * self.KF * self.MAX_RPM ** 2)
         if self.DRONE_MODEL == DroneModel.CF2X:
-            self.MAX_XY_TORQUE = (2*self.L*self.KF*self.MAX_RPM**2)/np.sqrt(2)
+            self.MAX_XY_TORQUE = (2 * self.L * self.KF * self.MAX_RPM ** 2) / np.sqrt(2)
         elif self.DRONE_MODEL == DroneModel.CF2P:
-            self.MAX_XY_TORQUE = (self.L*self.KF*self.MAX_RPM**2)
+            self.MAX_XY_TORQUE = (self.L * self.KF * self.MAX_RPM ** 2)
         elif self.DRONE_MODEL == DroneModel.RACE:
-            self.MAX_XY_TORQUE = (2*self.L*self.KF*self.MAX_RPM**2)/np.sqrt(2)
-        self.MAX_Z_TORQUE = (2*self.KM*self.MAX_RPM**2)
-        self.GND_EFF_H_CLIP = 0.25 * self.PROP_RADIUS * np.sqrt((15 * self.MAX_RPM**2 * self.KF * self.GND_EFF_COEFF) / self.MAX_THRUST)
+            self.MAX_XY_TORQUE = (2 * self.L * self.KF * self.MAX_RPM ** 2) / np.sqrt(2)
+        self.MAX_Z_TORQUE = (2 * self.KM * self.MAX_RPM ** 2)
+        self.GND_EFF_H_CLIP = 0.25 * self.PROP_RADIUS * np.sqrt(
+            (15 * self.MAX_RPM ** 2 * self.KF * self.GND_EFF_COEFF) / self.MAX_THRUST)
         #### Create attributes for vision tasks ####################
         if self.RECORD:
-            self.ONBOARD_IMG_PATH = os.path.join(self.OUTPUT_FOLDER, "recording_" + datetime.now().strftime("%m.%d.%Y_%H.%M.%S"))
+            self.ONBOARD_IMG_PATH = os.path.join(self.OUTPUT_FOLDER,
+                                                 "recording_" + datetime.now().strftime("%m.%d.%Y_%H.%M.%S"))
             os.makedirs(os.path.dirname(self.ONBOARD_IMG_PATH), exist_ok=True)
         self.VISION_ATTR = vision_attributes
         if self.VISION_ATTR:
-            self.IMG_RES = np.array([64, 48])
+            self.IMG_RES = np.array([640, 480])
             self.IMG_FRAME_PER_SEC = 24
-            self.IMG_CAPTURE_FREQ = int(self.PYB_FREQ/self.IMG_FRAME_PER_SEC)
+            self.IMG_CAPTURE_FREQ = int(self.PYB_FREQ / self.IMG_FRAME_PER_SEC)
             self.rgb = np.zeros(((self.NUM_DRONES, self.IMG_RES[1], self.IMG_RES[0], 4)))
             self.dep = np.ones(((self.NUM_DRONES, self.IMG_RES[1], self.IMG_RES[0])))
             self.seg = np.zeros(((self.NUM_DRONES, self.IMG_RES[1], self.IMG_RES[0])))
-            if self.IMG_CAPTURE_FREQ%self.PYB_STEPS_PER_CTRL != 0:
-                print("[ERROR] in BaseAviary.__init__(), PyBullet and control frequencies incompatible with the desired video capture frame rate ({:f}Hz)".format(self.IMG_FRAME_PER_SEC))
+            if self.IMG_CAPTURE_FREQ % self.PYB_STEPS_PER_CTRL != 0:
+                print(
+                    "[ERROR] in BaseAviary.__init__(), PyBullet and control frequencies incompatible with the desired video capture frame rate ({:f}Hz)".format(
+                        self.IMG_FRAME_PER_SEC))
                 exit()
             if self.RECORD:
                 for i in range(self.NUM_DRONES):
-                    os.makedirs(os.path.dirname(self.ONBOARD_IMG_PATH+"/drone_"+str(i)+"/"), exist_ok=True)
+                    os.makedirs(os.path.dirname(self.ONBOARD_IMG_PATH + "/drone_" + str(i) + "/"), exist_ok=True)
         #### Connect to PyBullet ###################################
         if self.GUI:
             #### With debug GUI ########################################
-            self.CLIENT = p.connect(p.GUI) # p.connect(p.GUI, options="--opengl2")
-            for i in [p.COV_ENABLE_RGB_BUFFER_PREVIEW, p.COV_ENABLE_DEPTH_BUFFER_PREVIEW, p.COV_ENABLE_SEGMENTATION_MARK_PREVIEW]:
+            self.CLIENT = p.connect(p.GUI)  # p.connect(p.GUI, options="--opengl2")
+            for i in [p.COV_ENABLE_RGB_BUFFER_PREVIEW, p.COV_ENABLE_DEPTH_BUFFER_PREVIEW,
+                      p.COV_ENABLE_SEGMENTATION_MARK_PREVIEW]:
                 p.configureDebugVisualizer(i, 0, physicsClientId=self.CLIENT)
             p.resetDebugVisualizerCamera(cameraDistance=3,
                                          cameraYaw=-30,
@@ -161,9 +178,10 @@ class BaseAviary(gym.Env):
             print("projectionMatrix", ret[3])
             if self.USER_DEBUG:
                 #### Add input sliders to the GUI ##########################
-                self.SLIDERS = -1*np.ones(4)
+                self.SLIDERS = -1 * np.ones(4)
                 for i in range(4):
-                    self.SLIDERS[i] = p.addUserDebugParameter("Propeller "+str(i)+" RPM", 0, self.MAX_RPM, self.HOVER_RPM, physicsClientId=self.CLIENT)
+                    self.SLIDERS[i] = p.addUserDebugParameter("Propeller " + str(i) + " RPM", 0, self.MAX_RPM,
+                                                              self.HOVER_RPM, physicsClientId=self.CLIENT)
                 self.INPUT_SWITCH = p.addUserDebugParameter("Use GUI RPM", 9999, -1, 0, physicsClientId=self.CLIENT)
         else:
             #### Without debug GUI #####################################
@@ -173,10 +191,10 @@ class BaseAviary(gym.Env):
             # if platform == "linux": p.setAdditionalSearchPath(pybullet_data.getDataPath()); plugin = p.loadPlugin(egl.get_filename(), "_eglRendererPlugin"); print("plugin=", plugin)
             if self.RECORD:
                 #### Set the camera parameters to save frames in DIRECT mode
-                self.VID_WIDTH=int(640)
-                self.VID_HEIGHT=int(480)
+                self.VID_WIDTH = int(640)
+                self.VID_HEIGHT = int(480)
                 self.FRAME_PER_SEC = 24
-                self.CAPTURE_FREQ = int(self.PYB_FREQ/self.FRAME_PER_SEC)
+                self.CAPTURE_FREQ = int(self.PYB_FREQ / self.FRAME_PER_SEC)
                 self.CAM_VIEW = p.computeViewMatrixFromYawPitchRoll(distance=3,
                                                                     yaw=-30,
                                                                     pitch=-30,
@@ -186,16 +204,18 @@ class BaseAviary(gym.Env):
                                                                     physicsClientId=self.CLIENT
                                                                     )
                 self.CAM_PRO = p.computeProjectionMatrixFOV(fov=60.0,
-                                                            aspect=self.VID_WIDTH/self.VID_HEIGHT,
+                                                            aspect=self.VID_WIDTH / self.VID_HEIGHT,
                                                             nearVal=0.1,
                                                             farVal=1000.0
                                                             )
         #### Set initial poses #####################################
         if initial_xyzs is None:
-            self.INIT_XYZS = np.vstack([np.array([x*4*self.L for x in range(self.NUM_DRONES)]), \
-                                        np.array([y*4*self.L for y in range(self.NUM_DRONES)]), \
-                                        np.ones(self.NUM_DRONES) * (self.COLLISION_H/2-self.COLLISION_Z_OFFSET+.1)]).transpose().reshape(self.NUM_DRONES, 3)
-        elif np.array(initial_xyzs).shape == (self.NUM_DRONES,3):
+            self.INIT_XYZS = np.vstack([np.array([x * 4 * self.L for x in range(self.NUM_DRONES)]), \
+                                        np.array([y * 4 * self.L for y in range(self.NUM_DRONES)]), \
+                                        np.ones(self.NUM_DRONES) * (
+                                                self.COLLISION_H / 2 - self.COLLISION_Z_OFFSET + .1)]).transpose().reshape(
+                self.NUM_DRONES, 3)
+        elif np.array(initial_xyzs).shape == (self.NUM_DRONES, 3):
             self.INIT_XYZS = initial_xyzs
         else:
             print("[ERROR] invalid initial_xyzs in BaseAviary.__init__(), try initial_xyzs.reshape(NUM_DRONES,3)")
@@ -205,6 +225,29 @@ class BaseAviary(gym.Env):
             self.INIT_RPYS = initial_rpys
         else:
             print("[ERROR] invalid initial_rpys in BaseAviary.__init__(), try initial_rpys.reshape(NUM_DRONES,3)")
+        #### Init ROS data #########################################
+        if not rclpy.ok():
+            rclpy.init()
+        self._ros_node = Node('gym_simulator_node')
+
+        self.altitude_publishers = []
+        self.image_raw_publishers = []
+        self.accelerator_publishers = []
+        self.gyroscope_publishers = []
+
+        for drone_id in range(self.NUM_DRONES):
+            self.altitude_publishers.append(
+                self._ros_node.create_publisher(std_msgs.msg.Float32, f'/drone{drone_id}/altitude',
+                                                self.ROS_TOPICS_QUEUE_SIZE))
+            self.image_raw_publishers.append(
+                self._ros_node.create_publisher(sensor_msgs.msg.Image, f'/drone{drone_id}/camera/image_raw',
+                                                self.ROS_TOPICS_QUEUE_SIZE))
+            self.accelerator_publishers.append(
+                self._ros_node.create_publisher(geometry_msgs.msg.Vector3, f'/drone{drone_id}/imu/accel',
+                                                self.ROS_TOPICS_QUEUE_SIZE))
+            self.gyroscope_publishers.append(
+                self._ros_node.create_publisher(geometry_msgs.msg.Vector3, f'/drone{drone_id}/imu/gyro',
+                                                self.ROS_TOPICS_QUEUE_SIZE))
         #### Create action and observation spaces ##################
         self.action_space = self._actionSpace()
         self.observation_space = self._observationSpace()
@@ -214,12 +257,12 @@ class BaseAviary(gym.Env):
         self._updateAndStoreKinematicInformation()
         #### Start video recording #################################
         self._startVideoRecording()
-    
+
     ################################################################################
 
     def reset(self,
-              seed : int = None,
-              options : dict = None):
+              seed: int = None,
+              options: dict = None):
         """Resets the environment.
 
         Parameters
@@ -253,7 +296,7 @@ class BaseAviary(gym.Env):
         initial_obs = self._computeObs()
         initial_info = self._computeInfo()
         return initial_obs, initial_info
-    
+
     ################################################################################
 
     def step(self,
@@ -288,33 +331,6 @@ class BaseAviary(gym.Env):
             in each subclass for its format.
 
         """
-        #### Save PNG video frames if RECORD=True and GUI=False ####
-        if self.RECORD and not self.GUI and self.step_counter%self.CAPTURE_FREQ == 0:
-            [w, h, rgb, dep, seg] = p.getCameraImage(width=self.VID_WIDTH,
-                                                     height=self.VID_HEIGHT,
-                                                     shadow=1,
-                                                     viewMatrix=self.CAM_VIEW,
-                                                     projectionMatrix=self.CAM_PRO,
-                                                     renderer=p.ER_TINY_RENDERER,
-                                                     flags=p.ER_SEGMENTATION_MASK_OBJECT_AND_LINKINDEX,
-                                                     physicsClientId=self.CLIENT
-                                                     )
-            (Image.fromarray(np.reshape(rgb, (h, w, 4)), 'RGBA')).save(os.path.join(self.IMG_PATH, "frame_"+str(self.FRAME_NUM)+".png"))
-            #### Save the depth or segmentation view instead #######
-            # dep = ((dep-np.min(dep)) * 255 / (np.max(dep)-np.min(dep))).astype('uint8')
-            # (Image.fromarray(np.reshape(dep, (h, w)))).save(self.IMG_PATH+"frame_"+str(self.FRAME_NUM)+".png")
-            # seg = ((seg-np.min(seg)) * 255 / (np.max(seg)-np.min(seg))).astype('uint8')
-            # (Image.fromarray(np.reshape(seg, (h, w)))).save(self.IMG_PATH+"frame_"+str(self.FRAME_NUM)+".png")
-            self.FRAME_NUM += 1
-            if self.VISION_ATTR:
-                for i in range(self.NUM_DRONES):
-                    self.rgb[i], self.dep[i], self.seg[i] = self._getDroneImages(i)
-                    #### Printing observation to PNG frames example ############
-                    self._exportImage(img_type=ImageType.RGB, # ImageType.BW, ImageType.DEP, ImageType.SEG
-                                    img_input=self.rgb[i],
-                                    path=self.ONBOARD_IMG_PATH+"/drone_"+str(i)+"/",
-                                    frame_num=int(self.step_counter/self.IMG_CAPTURE_FREQ)
-                                    )
         #### Read the GUI's input parameters #######################
         if self.GUI and self.USER_DEBUG:
             current_input_switch = p.readUserDebugParameter(self.INPUT_SWITCH, physicsClientId=self.CLIENT)
@@ -325,7 +341,7 @@ class BaseAviary(gym.Env):
             for i in range(4):
                 self.gui_input[i] = p.readUserDebugParameter(int(self.SLIDERS[i]), physicsClientId=self.CLIENT)
             clipped_action = np.tile(self.gui_input, (self.NUM_DRONES, 1))
-            if self.step_counter%(self.PYB_FREQ/2) == 0:
+            if self.step_counter % (self.PYB_FREQ / 2) == 0:
                 self.GUI_INPUT_TEXT = [p.addUserDebugText("Using GUI RPM",
                                                           textPosition=[0, 0, 0],
                                                           textColorRGB=[1, 0, 0],
@@ -343,10 +359,11 @@ class BaseAviary(gym.Env):
         for _ in range(self.PYB_STEPS_PER_CTRL):
             #### Update and store the drones kinematic info for certain
             #### Between aggregate steps for certain types of update ###
-            if self.PYB_STEPS_PER_CTRL > 1 and self.PHYSICS in [Physics.DYN, Physics.PYB_GND, Physics.PYB_DRAG, Physics.PYB_DW, Physics.PYB_GND_DRAG_DW]:
+            if self.PYB_STEPS_PER_CTRL > 1 and self.PHYSICS in [Physics.DYN, Physics.PYB_GND, Physics.PYB_DRAG,
+                                                                Physics.PYB_DW, Physics.PYB_GND_DRAG_DW]:
                 self._updateAndStoreKinematicInformation()
             #### Step the simulation using the desired physics update ##
-            for i in range (self.NUM_DRONES):
+            for i in range(self.NUM_DRONES):
                 if self.PHYSICS == Physics.PYB:
                     self._physics(clipped_action[i, :], i)
                 elif self.PHYSICS == Physics.DYN:
@@ -372,6 +389,33 @@ class BaseAviary(gym.Env):
             self.last_clipped_action = clipped_action
         #### Update and store the drones kinematic information #####
         self._updateAndStoreKinematicInformation()
+
+        #### Publish ROS data ######################################
+        self._publish_ros_data()
+
+        #### Save PNG video frames if RECORD=True and GUI=False ####
+        if self.RECORD and not self.GUI and self.step_counter % self.CAPTURE_FREQ == 0:
+            [w, h, rgb, dep, seg] = p.getCameraImage(width=self.VID_WIDTH,
+                                                     height=self.VID_HEIGHT,
+                                                     shadow=1,
+                                                     viewMatrix=self.CAM_VIEW,
+                                                     projectionMatrix=self.CAM_PRO,
+                                                     renderer=p.ER_TINY_RENDERER,
+                                                     flags=p.ER_SEGMENTATION_MASK_OBJECT_AND_LINKINDEX,
+                                                     physicsClientId=self.CLIENT
+                                                     )
+            (Image.fromarray(np.reshape(rgb, (h, w, 4)), 'RGBA')).save(
+                os.path.join(self.IMG_PATH, "frame_" + str(self.FRAME_NUM) + ".png"))
+            self.FRAME_NUM += 1
+            if self.VISION_ATTR:
+                for i in range(self.NUM_DRONES):
+                    self.rgb[i], self.dep[i], self.seg[i] = self._getDroneImages(i)
+                    #### Printing observation to PNG frames example ############
+                    self._exportImage(img_type=ImageType.RGB,  # ImageType.BW, ImageType.DEP, ImageType.SEG
+                                      img_input=self.rgb[i],
+                                      path=self.ONBOARD_IMG_PATH + "/drone_" + str(i) + "/",
+                                      frame_num=int(self.step_counter / self.IMG_CAPTURE_FREQ)
+                                      )
         #### Prepare the return values #############################
         obs = self._computeObs()
         reward = self._computeReward()
@@ -380,10 +424,50 @@ class BaseAviary(gym.Env):
         info = self._computeInfo()
         #### Advance the step counter ##############################
         self.step_counter = self.step_counter + (1 * self.PYB_STEPS_PER_CTRL)
+
+        #### Spin ROS node once ####################################
+        rclpy.spin_once(self._ros_node, timeout_sec=0)
+
         return obs, reward, terminated, truncated, info
-    
+
     ################################################################################
-    
+
+    def _publish_ros_data(self):
+        """Publish drone data to ROS topics."""
+        for i in range(self.NUM_DRONES):
+            # Publish altitude
+            altitude_msg = std_msgs.msg.Float32()
+            altitude_msg.data = float(self.pos[i, 2])
+            self.altitude_publishers[i].publish(altitude_msg)
+
+            # Publish accelerometer data (simplified - using velocity differences)
+            accelerator_msg = geometry_msgs.msg.Vector3()
+            # This is a simplified calculation - in reality you'd need proper IMU simulation
+            accelerator_msg.x = float(self.vel[i, 0])
+            accelerator_msg.y = float(self.vel[i, 1])
+            accelerator_msg.z = float(self.vel[i, 2])
+            self.accelerator_publishers[i].publish(accelerator_msg)
+
+            # Publish gyroscope data
+            gyro_msg = geometry_msgs.msg.Vector3()
+            gyro_msg.x = float(self.ang_v[i, 0])
+            gyro_msg.y = float(self.ang_v[i, 1])
+            gyro_msg.z = float(self.ang_v[i, 2])
+            self.gyroscope_publishers[i].publish(gyro_msg)
+
+            # Publish camera image if vision attributes are enabled
+            if self.VISION_ATTR and self.step_counter % self.IMG_CAPTURE_FREQ == 0:
+                rgb, _, _ = self._getDroneImages(i)
+                image_msg = sensor_msgs.msg.Image()
+                image_msg.height = rgb.shape[0]
+                image_msg.width = rgb.shape[1]
+                image_msg.encoding = 'rgba8'
+                image_msg.step = rgb.shape[1] * 4  # 4 channels * 1 byte per channel
+                image_msg.data = rgb.tobytes()
+                self.image_raw_publishers[i].publish(image_msg)
+
+    ################################################################################
+
     def render(self,
                mode='human',
                close=False
@@ -399,18 +483,25 @@ class BaseAviary(gym.Env):
 
         """
         if self.first_render_call and not self.GUI:
-            print("[WARNING] BaseAviary.render() is implemented as text-only, re-initialize the environment using Aviary(gui=True) to use PyBullet's graphical interface")
+            print(
+                "[WARNING] BaseAviary.render() is implemented as text-only, re-initialize the environment using Aviary(gui=True) to use PyBullet's graphical interface")
             self.first_render_call = False
         print("\n[INFO] BaseAviary.render() ——— it {:04d}".format(self.step_counter),
-              "——— wall-clock time {:.1f}s,".format(time.time()-self.RESET_TIME),
-              "simulation time {:.1f}s@{:d}Hz ({:.2f}x)".format(self.step_counter*self.PYB_TIMESTEP, self.PYB_FREQ, (self.step_counter*self.PYB_TIMESTEP)/(time.time()-self.RESET_TIME)))
-        for i in range (self.NUM_DRONES):
+              "——— wall-clock time {:.1f}s,".format(time.time() - self.RESET_TIME),
+              "simulation time {:.1f}s@{:d}Hz ({:.2f}x)".format(self.step_counter * self.PYB_TIMESTEP, self.PYB_FREQ,
+                                                                (self.step_counter * self.PYB_TIMESTEP) / (
+                                                                        time.time() - self.RESET_TIME)))
+        for i in range(self.NUM_DRONES):
+            # Print info to console
             print("[INFO] BaseAviary.render() ——— drone {:d}".format(i),
                   "——— x {:+06.2f}, y {:+06.2f}, z {:+06.2f}".format(self.pos[i, 0], self.pos[i, 1], self.pos[i, 2]),
                   "——— velocity {:+06.2f}, {:+06.2f}, {:+06.2f}".format(self.vel[i, 0], self.vel[i, 1], self.vel[i, 2]),
-                  "——— roll {:+06.2f}, pitch {:+06.2f}, yaw {:+06.2f}".format(self.rpy[i, 0]*self.RAD2DEG, self.rpy[i, 1]*self.RAD2DEG, self.rpy[i, 2]*self.RAD2DEG),
-                  "——— angular velocity {:+06.4f}, {:+06.4f}, {:+06.4f} ——— ".format(self.ang_v[i, 0], self.ang_v[i, 1], self.ang_v[i, 2]))
-    
+                  "——— roll {:+06.2f}, pitch {:+06.2f}, yaw {:+06.2f}".format(self.rpy[i, 0] * self.RAD2DEG,
+                                                                              self.rpy[i, 1] * self.RAD2DEG,
+                                                                              self.rpy[i, 2] * self.RAD2DEG),
+                  "——— angular velocity {:+06.4f}, {:+06.4f}, {:+06.4f} ——— ".format(self.ang_v[i, 0], self.ang_v[i, 1],
+                                                                                     self.ang_v[i, 2]))
+
     ################################################################################
 
     def close(self):
@@ -419,7 +510,10 @@ class BaseAviary(gym.Env):
         if self.RECORD and self.GUI:
             p.stopStateLogging(self.VIDEO_ID, physicsClientId=self.CLIENT)
         p.disconnect(physicsClientId=self.CLIENT)
-    
+        if hasattr(self, '_ros_node'):
+            self._ros_node.destroy_node()
+            rclpy.shutdown()
+
     ################################################################################
 
     def getPyBulletClient(self):
@@ -432,7 +526,7 @@ class BaseAviary(gym.Env):
 
         """
         return self.CLIENT
-    
+
     ################################################################################
 
     def getDroneIds(self):
@@ -445,7 +539,7 @@ class BaseAviary(gym.Env):
 
         """
         return self.DRONE_IDS
-    
+
     ################################################################################
 
     def _housekeeping(self):
@@ -459,11 +553,11 @@ class BaseAviary(gym.Env):
         self.RESET_TIME = time.time()
         self.step_counter = 0
         self.first_render_call = True
-        self.X_AX = -1*np.ones(self.NUM_DRONES)
-        self.Y_AX = -1*np.ones(self.NUM_DRONES)
-        self.Z_AX = -1*np.ones(self.NUM_DRONES)
-        self.GUI_INPUT_TEXT = -1*np.ones(self.NUM_DRONES)
-        self.USE_GUI_RPM=False
+        self.X_AX = -1 * np.ones(self.NUM_DRONES)
+        self.Y_AX = -1 * np.ones(self.NUM_DRONES)
+        self.Z_AX = -1 * np.ones(self.NUM_DRONES)
+        self.GUI_INPUT_TEXT = -1 * np.ones(self.NUM_DRONES)
+        self.USE_GUI_RPM = False
         self.last_input_switch = 0
         self.last_clipped_action = np.zeros((self.NUM_DRONES, 4))
         self.gui_input = np.zeros(4)
@@ -483,12 +577,13 @@ class BaseAviary(gym.Env):
         #### Load ground plane, drone and obstacles models #########
         self.PLANE_ID = p.loadURDF("plane.urdf", physicsClientId=self.CLIENT)
 
-        self.DRONE_IDS = np.array([p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/'+self.URDF),
-                                              self.INIT_XYZS[i,:],
-                                              p.getQuaternionFromEuler(self.INIT_RPYS[i,:]),
-                                              flags = p.URDF_USE_INERTIA_FROM_FILE,
-                                              physicsClientId=self.CLIENT
-                                              ) for i in range(self.NUM_DRONES)])
+        self.DRONE_IDS = np.array(
+            [p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/' + self.URDF),
+                        self.INIT_XYZS[i, :],
+                        p.getQuaternionFromEuler(self.INIT_RPYS[i, :]),
+                        flags=p.URDF_USE_INERTIA_FROM_FILE,
+                        physicsClientId=self.CLIENT
+                        ) for i in range(self.NUM_DRONES)])
         #### Remove default damping #################################
         # for i in range(self.NUM_DRONES):
         #     p.changeDynamics(self.DRONE_IDS[i], -1, linearDamping=0, angularDamping=0)
@@ -500,10 +595,10 @@ class BaseAviary(gym.Env):
         #### Disable collisions between drones' and the ground plane
         #### E.g., to start a drone at [0,0,0] #####################
         # for i in range(self.NUM_DRONES):
-            # p.setCollisionFilterPair(bodyUniqueIdA=self.PLANE_ID, bodyUniqueIdB=self.DRONE_IDS[i], linkIndexA=-1, linkIndexB=-1, enableCollision=0, physicsClientId=self.CLIENT)
+        # p.setCollisionFilterPair(bodyUniqueIdA=self.PLANE_ID, bodyUniqueIdB=self.DRONE_IDS[i], linkIndexA=-1, linkIndexB=-1, enableCollision=0, physicsClientId=self.CLIENT)
         if self.OBSTACLES:
             self._addObstacles()
-    
+
     ################################################################################
 
     def _updateAndStoreKinematicInformation(self):
@@ -513,11 +608,11 @@ class BaseAviary(gym.Env):
         and improve performance (at the expense of memory).
 
         """
-        for i in range (self.NUM_DRONES):
+        for i in range(self.NUM_DRONES):
             self.pos[i], self.quat[i] = p.getBasePositionAndOrientation(self.DRONE_IDS[i], physicsClientId=self.CLIENT)
             self.rpy[i] = p.getEulerFromQuaternion(self.quat[i])
             self.vel[i], self.ang_v[i] = p.getBaseVelocity(self.DRONE_IDS[i], physicsClientId=self.CLIENT)
-    
+
     ################################################################################
 
     def _startVideoRecording(self):
@@ -528,14 +623,17 @@ class BaseAviary(gym.Env):
         """
         if self.RECORD and self.GUI:
             self.VIDEO_ID = p.startStateLogging(loggingType=p.STATE_LOGGING_VIDEO_MP4,
-                                                fileName=os.path.join(self.OUTPUT_FOLDER, "video-"+datetime.now().strftime("%m.%d.%Y_%H.%M.%S")+".mp4"),
+                                                fileName=os.path.join(self.OUTPUT_FOLDER,
+                                                                      "video-" + datetime.now().strftime(
+                                                                          "%m.%d.%Y_%H.%M.%S") + ".mp4"),
                                                 physicsClientId=self.CLIENT
                                                 )
         if self.RECORD and not self.GUI:
             self.FRAME_NUM = 0
-            self.IMG_PATH = os.path.join(self.OUTPUT_FOLDER, "recording_" + datetime.now().strftime("%m.%d.%Y_%H.%M.%S"), '')
+            self.IMG_PATH = os.path.join(self.OUTPUT_FOLDER,
+                                         "recording_" + datetime.now().strftime("%m.%d.%Y_%H.%M.%S"), '')
             os.makedirs(os.path.dirname(self.IMG_PATH), exist_ok=True)
-    
+
     ################################################################################
 
     def _getDroneStateVector(self,
@@ -550,7 +648,7 @@ class BaseAviary(gym.Env):
 
         Returns
         -------
-        ndarray 
+        ndarray
             (20,)-shaped array of floats containing the state vector of the n-th drone.
             Check the only line in this method and `_updateAndStoreKinematicInformation()`
             to understand its format.
@@ -558,13 +656,13 @@ class BaseAviary(gym.Env):
         """
         state = np.hstack([self.pos[nth_drone, :], self.quat[nth_drone, :], self.rpy[nth_drone, :],
                            self.vel[nth_drone, :], self.ang_v[nth_drone, :], self.last_clipped_action[nth_drone, :]])
-        return state.reshape(20,)
+        return state.reshape(20, )
 
     ################################################################################
 
     def _getDroneImages(self,
                         nth_drone,
-                        segmentation: bool=True
+                        segmentation: bool = True
                         ):
         """Returns camera captures from the n-th drone POV.
 
@@ -578,7 +676,7 @@ class BaseAviary(gym.Env):
 
         Returns
         -------
-        ndarray 
+        ndarray
             (h, w, 4)-shaped array of uint8's containing the RBG(A) image captured from the n-th drone's POV.
         ndarray
             (h, w)-shaped array of uint8's containing the depth image captured from the n-th drone's POV.
@@ -591,17 +689,17 @@ class BaseAviary(gym.Env):
             exit()
         rot_mat = np.array(p.getMatrixFromQuaternion(self.quat[nth_drone, :])).reshape(3, 3)
         #### Set target point, camera view and projection matrices #
-        target = np.dot(rot_mat,np.array([1000, 0, 0])) + np.array(self.pos[nth_drone, :])
-        DRONE_CAM_VIEW = p.computeViewMatrix(cameraEyePosition=self.pos[nth_drone, :]+np.array([0, 0, self.L]),
+        target = np.dot(rot_mat, np.array([1000, 0, 0])) + np.array(self.pos[nth_drone, :])
+        DRONE_CAM_VIEW = p.computeViewMatrix(cameraEyePosition=self.pos[nth_drone, :] + np.array([0, 0, self.L]),
                                              cameraTargetPosition=target,
                                              cameraUpVector=[0, 0, 1],
                                              physicsClientId=self.CLIENT
                                              )
-        DRONE_CAM_PRO =  p.computeProjectionMatrixFOV(fov=60.0,
-                                                      aspect=1.0,
-                                                      nearVal=self.L,
-                                                      farVal=1000.0
-                                                      )
+        DRONE_CAM_PRO = p.computeProjectionMatrixFOV(fov=60.0,
+                                                     aspect=1.0,
+                                                     nearVal=self.L,
+                                                     farVal=1000.0
+                                                     )
         SEG_FLAG = p.ER_SEGMENTATION_MASK_OBJECT_AND_LINKINDEX if segmentation else p.ER_NO_SEGMENTATION_MASK
         [w, h, rgb, dep, seg] = p.getCameraImage(width=self.IMG_RES[0],
                                                  height=self.IMG_RES[1],
@@ -614,6 +712,10 @@ class BaseAviary(gym.Env):
         rgb = np.reshape(rgb, (h, w, 4))
         dep = np.reshape(dep, (h, w))
         seg = np.reshape(seg, (h, w))
+        # print("Imshowing images")
+        # cv2.imshow("RGB", rgb)
+        # dep_showing = np.repeat(dep[:, :, np.newaxis], 4, axis=2)
+        # cv2.imshow("DEP", dep_showing)
         return rgb, dep, seg
 
     ################################################################################
@@ -622,7 +724,7 @@ class BaseAviary(gym.Env):
                      img_type: ImageType,
                      img_input,
                      path: str,
-                     frame_num: int=0
+                     frame_num: int = 0
                      ):
         """Returns camera captures from the n-th drone POV.
 
@@ -640,18 +742,19 @@ class BaseAviary(gym.Env):
 
         """
         if img_type == ImageType.RGB:
-            (Image.fromarray(img_input.astype('uint8'), 'RGBA')).save(os.path.join(path,"frame_"+str(frame_num)+".png"))
+            (Image.fromarray(img_input.astype('uint8'), 'RGBA')).save(
+                os.path.join(path, "frame_" + str(frame_num) + ".png"))
         elif img_type == ImageType.DEP:
-            temp = ((img_input-np.min(img_input)) * 255 / (np.max(img_input)-np.min(img_input))).astype('uint8')
+            temp = ((img_input - np.min(img_input)) * 255 / (np.max(img_input) - np.min(img_input))).astype('uint8')
         elif img_type == ImageType.SEG:
-            temp = ((img_input-np.min(img_input)) * 255 / (np.max(img_input)-np.min(img_input))).astype('uint8')
+            temp = ((img_input - np.min(img_input)) * 255 / (np.max(img_input) - np.min(img_input))).astype('uint8')
         elif img_type == ImageType.BW:
             temp = (np.sum(img_input[:, :, 0:2], axis=2) / 3).astype('uint8')
         else:
             print("[ERROR] in BaseAviary._exportImage(), unknown ImageType")
             exit()
         if img_type != ImageType.RGB:
-            (Image.fromarray(temp)).save(os.path.join(path,"frame_"+str(frame_num)+".png"))
+            (Image.fromarray(temp)).save(os.path.join(path, "frame_" + str(frame_num) + ".png"))
 
     ################################################################################
 
@@ -663,19 +766,19 @@ class BaseAviary(gym.Env):
         Returns
         -------
         ndarray
-            (NUM_DRONES, NUM_DRONES)-shaped array of 0's and 1's representing the adjacency matrix 
+            (NUM_DRONES, NUM_DRONES)-shaped array of 0's and 1's representing the adjacency matrix
             of the system: adj_mat[i,j] == 1 if (i, j) are neighbors; == 0 otherwise.
 
         """
         adjacency_mat = np.identity(self.NUM_DRONES)
-        for i in range(self.NUM_DRONES-1):
-            for j in range(self.NUM_DRONES-i-1):
-                if np.linalg.norm(self.pos[i, :]-self.pos[j+i+1, :]) < self.NEIGHBOURHOOD_RADIUS:
-                    adjacency_mat[i, j+i+1] = adjacency_mat[j+i+1, i] = 1
+        for i in range(self.NUM_DRONES - 1):
+            for j in range(self.NUM_DRONES - i - 1):
+                if np.linalg.norm(self.pos[i, :] - self.pos[j + i + 1, :]) < self.NEIGHBOURHOOD_RADIUS:
+                    adjacency_mat[i, j + i + 1] = adjacency_mat[j + i + 1, i] = 1
         return adjacency_mat
-    
+
     ################################################################################
-    
+
     def _physics(self,
                  rpm,
                  nth_drone
@@ -690,8 +793,8 @@ class BaseAviary(gym.Env):
             The ordinal number/position of the desired drone in list self.DRONE_IDS.
 
         """
-        forces = np.array(rpm**2)*self.KF
-        torques = np.array(rpm**2)*self.KM
+        forces = np.array(rpm ** 2) * self.KF
+        torques = np.array(rpm ** 2) * self.KM
         if self.DRONE_MODEL == DroneModel.RACE:
             torques = -torques
         z_torque = (-torques[0] + torques[1] - torques[2] + torques[3])
@@ -730,16 +833,17 @@ class BaseAviary(gym.Env):
         """
         #### Kin. info of all links (propellers and center of mass)
         link_states = p.getLinkStates(self.DRONE_IDS[nth_drone],
-                                        linkIndices=[0, 1, 2, 3, 4],
-                                        computeLinkVelocity=1,
-                                        computeForwardKinematics=1,
-                                        physicsClientId=self.CLIENT
-                                        )
+                                      linkIndices=[0, 1, 2, 3, 4],
+                                      computeLinkVelocity=1,
+                                      computeForwardKinematics=1,
+                                      physicsClientId=self.CLIENT
+                                      )
         #### Simple, per-propeller ground effects ##################
-        prop_heights = np.array([link_states[0][0][2], link_states[1][0][2], link_states[2][0][2], link_states[3][0][2]])
+        prop_heights = np.array(
+            [link_states[0][0][2], link_states[1][0][2], link_states[2][0][2], link_states[3][0][2]])
         prop_heights = np.clip(prop_heights, self.GND_EFF_H_CLIP, np.inf)
-        gnd_effects = np.array(rpm**2) * self.KF * self.GND_EFF_COEFF * (self.PROP_RADIUS/(4 * prop_heights))**2
-        if np.abs(self.rpy[nth_drone,0]) < np.pi/2 and np.abs(self.rpy[nth_drone,1]) < np.pi/2:
+        gnd_effects = np.array(rpm ** 2) * self.KF * self.GND_EFF_COEFF * (self.PROP_RADIUS / (4 * prop_heights)) ** 2
+        if np.abs(self.rpy[nth_drone, 0]) < np.pi / 2 and np.abs(self.rpy[nth_drone, 1]) < np.pi / 2:
             for i in range(4):
                 p.applyExternalForce(self.DRONE_IDS[nth_drone],
                                      i,
@@ -748,7 +852,7 @@ class BaseAviary(gym.Env):
                                      flags=p.LINK_FRAME,
                                      physicsClientId=self.CLIENT
                                      )
-    
+
     ################################################################################
 
     def _drag(self,
@@ -770,8 +874,8 @@ class BaseAviary(gym.Env):
         #### Rotation matrix of the base ###########################
         base_rot = np.array(p.getMatrixFromQuaternion(self.quat[nth_drone, :])).reshape(3, 3)
         #### Simple draft model applied to the base/center of mass #
-        drag_factors = -1 * self.DRAG_COEFF * np.sum(np.array(2*np.pi*rpm/60))
-        drag = np.dot(base_rot.T, drag_factors*np.array(self.vel[nth_drone, :]))
+        drag_factors = -1 * self.DRAG_COEFF * np.sum(np.array(2 * np.pi * rpm / 60))
+        drag = np.dot(base_rot.T, drag_factors * np.array(self.vel[nth_drone, :]))
         p.applyExternalForce(self.DRONE_IDS[nth_drone],
                              4,
                              forceObj=drag,
@@ -779,7 +883,7 @@ class BaseAviary(gym.Env):
                              flags=p.LINK_FRAME,
                              physicsClientId=self.CLIENT
                              )
-    
+
     ################################################################################
 
     def _downwash(self,
@@ -798,10 +902,10 @@ class BaseAviary(gym.Env):
         for i in range(self.NUM_DRONES):
             delta_z = self.pos[i, 2] - self.pos[nth_drone, 2]
             delta_xy = np.linalg.norm(np.array(self.pos[i, 0:2]) - np.array(self.pos[nth_drone, 0:2]))
-            if delta_z > 0 and delta_xy < 10: # Ignore drones more than 10 meters away
-                alpha = self.DW_COEFF_1 * (self.PROP_RADIUS/(4*delta_z))**2
+            if delta_z > 0 and delta_xy < 10:  # Ignore drones more than 10 meters away
+                alpha = self.DW_COEFF_1 * (self.PROP_RADIUS / (4 * delta_z)) ** 2
                 beta = self.DW_COEFF_2 * delta_z + self.DW_COEFF_3
-                downwash = [0, 0, -alpha * np.exp(-.5*(delta_xy/beta)**2)]
+                downwash = [0, 0, -alpha * np.exp(-.5 * (delta_xy / beta) ** 2)]
                 p.applyExternalForce(self.DRONE_IDS[nth_drone],
                                      4,
                                      forceObj=downwash,
@@ -829,27 +933,27 @@ class BaseAviary(gym.Env):
 
         """
         #### Current state #########################################
-        pos = self.pos[nth_drone,:]
-        quat = self.quat[nth_drone,:]
-        vel = self.vel[nth_drone,:]
-        rpy_rates = self.rpy_rates[nth_drone,:]
+        pos = self.pos[nth_drone, :]
+        quat = self.quat[nth_drone, :]
+        vel = self.vel[nth_drone, :]
+        rpy_rates = self.rpy_rates[nth_drone, :]
         rotation = np.array(p.getMatrixFromQuaternion(quat)).reshape(3, 3)
         #### Compute forces and torques ############################
-        forces = np.array(rpm**2) * self.KF
+        forces = np.array(rpm ** 2) * self.KF
         thrust = np.array([0, 0, np.sum(forces)])
         thrust_world_frame = np.dot(rotation, thrust)
         force_world_frame = thrust_world_frame - np.array([0, 0, self.GRAVITY])
-        z_torques = np.array(rpm**2)*self.KM
+        z_torques = np.array(rpm ** 2) * self.KM
         if self.DRONE_MODEL == DroneModel.RACE:
             z_torques = -z_torques
         z_torque = (-z_torques[0] + z_torques[1] - z_torques[2] + z_torques[3])
-        if self.DRONE_MODEL==DroneModel.RACE:
-            x_torque = (forces[0] + forces[1] - forces[2] - forces[3]) * (self.L/np.sqrt(2))
-            y_torque = (- forces[0] + forces[1] + forces[2] - forces[3]) * (self.L/np.sqrt(2))
-        elif self.DRONE_MODEL==DroneModel.CF2X:
-            x_torque = - (forces[0] + forces[1] - forces[2] - forces[3]) * (self.L/np.sqrt(2))
-            y_torque = (- forces[0] + forces[1] + forces[2] - forces[3]) * (self.L/np.sqrt(2))
-        elif self.DRONE_MODEL==DroneModel.CF2P:
+        if self.DRONE_MODEL == DroneModel.RACE:
+            x_torque = (forces[0] + forces[1] - forces[2] - forces[3]) * (self.L / np.sqrt(2))
+            y_torque = (- forces[0] + forces[1] + forces[2] - forces[3]) * (self.L / np.sqrt(2))
+        elif self.DRONE_MODEL == DroneModel.CF2X:
+            x_torque = - (forces[0] + forces[1] - forces[2] - forces[3]) * (self.L / np.sqrt(2))
+            y_torque = (- forces[0] + forces[1] + forces[2] - forces[3]) * (self.L / np.sqrt(2))
+        elif self.DRONE_MODEL == DroneModel.CF2P:
             x_torque = (forces[1] - forces[3]) * self.L
             y_torque = (-forces[0] + forces[2]) * self.L
         torques = np.array([x_torque, y_torque, z_torque])
@@ -874,7 +978,7 @@ class BaseAviary(gym.Env):
                             physicsClientId=self.CLIENT
                             )
         #### Store the roll, pitch, yaw rates for the next step ####
-        self.rpy_rates[nth_drone,:] = rpy_rates
+        self.rpy_rates[nth_drone, :] = rpy_rates
 
     def _integrateQ(self, quat, omega, dt):
         omega_norm = np.linalg.norm(omega)
@@ -882,9 +986,9 @@ class BaseAviary(gym.Env):
         if np.isclose(omega_norm, 0):
             return quat
         lambda_ = np.array([
-            [ 0,  r, -q, p],
-            [-r,  0,  p, q],
-            [ q, -p,  0, r],
+            [0, r, -q, p],
+            [-r, 0, p, q],
+            [q, -p, 0, r],
             [-p, -q, -r, 0]
         ]) * .5
         theta = omega_norm * dt / 2
@@ -911,8 +1015,9 @@ class BaseAviary(gym.Env):
         """
         if np.any(np.abs(action) > 1):
             print("\n[ERROR] it", self.step_counter, "in BaseAviary._normalizedActionToRPM(), out-of-bound action")
-        return np.where(action <= 0, (action+1)*self.HOVER_RPM, self.HOVER_RPM + (self.MAX_RPM - self.HOVER_RPM)*action) # Non-linear mapping: -1 -> 0, 0 -> HOVER_RPM, 1 -> MAX_RPM`
-    
+        return np.where(action <= 0, (action + 1) * self.HOVER_RPM, self.HOVER_RPM + (
+                self.MAX_RPM - self.HOVER_RPM) * action)  # Non-linear mapping: -1 -> 0, 0 -> HOVER_RPM, 1 -> MAX_RPM`
+
     ################################################################################
 
     def _showDroneLocalAxes(self,
@@ -927,7 +1032,7 @@ class BaseAviary(gym.Env):
 
         """
         if self.GUI:
-            AXIS_LENGTH = 2*self.L
+            AXIS_LENGTH = 2 * self.L
             self.X_AX[nth_drone] = p.addUserDebugLine(lineFromXYZ=[0, 0, 0],
                                                       lineToXYZ=[AXIS_LENGTH, 0, 0],
                                                       lineColorRGB=[1, 0, 0],
@@ -952,7 +1057,7 @@ class BaseAviary(gym.Env):
                                                       replaceItemUniqueId=int(self.Z_AX[nth_drone]),
                                                       physicsClientId=self.CLIENT
                                                       )
-    
+
     ################################################################################
 
     def _addObstacles(self):
@@ -976,12 +1081,12 @@ class BaseAviary(gym.Env):
                    )
         p.loadURDF("sphere2.urdf",
                    [0, 2, .5],
-                   p.getQuaternionFromEuler([0,0,0]),
+                   p.getQuaternionFromEuler([0, 0, 0]),
                    physicsClientId=self.CLIENT
                    )
-    
+
     ################################################################################
-    
+
     def _parseURDFParameters(self):
         """Loads parameters from an URDF file.
 
@@ -989,7 +1094,7 @@ class BaseAviary(gym.Env):
         files in folder `assets/`.
 
         """
-        URDF_TREE = etxml.parse(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/'+self.URDF)).getroot()
+        URDF_TREE = etxml.parse(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/' + self.URDF)).getroot()
         M = float(URDF_TREE[1][0][1].attrib['value'])
         L = float(URDF_TREE[0].attrib['arm'])
         THRUST2WEIGHT_RATIO = float(URDF_TREE[0].attrib['thrust2weight'])
@@ -1014,10 +1119,10 @@ class BaseAviary(gym.Env):
         DW_COEFF_2 = float(URDF_TREE[0].attrib['dw_coeff_2'])
         DW_COEFF_3 = float(URDF_TREE[0].attrib['dw_coeff_3'])
         return M, L, THRUST2WEIGHT_RATIO, J, J_INV, KF, KM, COLLISION_H, COLLISION_R, COLLISION_Z_OFFSET, MAX_SPEED_KMH, \
-               GND_EFF_COEFF, PROP_RADIUS, DRAG_COEFF, DW_COEFF_1, DW_COEFF_2, DW_COEFF_3
-    
+            GND_EFF_COEFF, PROP_RADIUS, DRAG_COEFF, DW_COEFF_1, DW_COEFF_2, DW_COEFF_3
+
     ################################################################################
-    
+
     def _actionSpace(self):
         """Returns the action space of the environment.
 
@@ -1025,7 +1130,7 @@ class BaseAviary(gym.Env):
 
         """
         raise NotImplementedError
-    
+
     ################################################################################
 
     def _observationSpace(self):
@@ -1035,9 +1140,9 @@ class BaseAviary(gym.Env):
 
         """
         raise NotImplementedError
-    
+
     ################################################################################
-    
+
     def _computeObs(self):
         """Returns the current observation of the environment.
 
@@ -1045,7 +1150,7 @@ class BaseAviary(gym.Env):
 
         """
         raise NotImplementedError
-    
+
     ################################################################################
 
     def _preprocessAction(self,
@@ -1082,7 +1187,7 @@ class BaseAviary(gym.Env):
 
         """
         raise NotImplementedError
-    
+
     ################################################################################
 
     def _computeTruncated(self):
@@ -1119,18 +1224,18 @@ class BaseAviary(gym.Env):
         current_position : ndarray
             drone's current position from state vector
         destination : ndarray
-            drone's target position 
+            drone's target position
         step_size: int
             distance next waypoint is from current position, default 1
 
         Returns
         ----------
-        next_pos: int 
+        next_pos: int
             intermediate waypoint for drone
 
         """
         direction = (
-            destination - current_position
+                destination - current_position
         )  # Calculate the direction vector
         distance = np.linalg.norm(
             direction
@@ -1142,9 +1247,9 @@ class BaseAviary(gym.Env):
             return destination
 
         normalized_direction = (
-            direction / distance
+                direction / distance
         )  # Normalize the direction vector
         next_step = (
-            current_position + normalized_direction * step_size
+                current_position + normalized_direction * step_size
         )  # Calculate the next step
         return next_step
